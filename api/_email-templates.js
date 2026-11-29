@@ -96,6 +96,58 @@ function chip(label, { bg = C.tealSoft, color = C.teal } = {}) {
   return `<span style="display:inline-block;padding:5px 12px;border-radius:999px;background:${bg};color:${color};font-family:${FONT};font-size:12px;font-weight:700;letter-spacing:.02em;">${escapeHtml(label)}</span>`;
 }
 
+/* ---------- dark mode ----------
+   Mail apps that support it (Apple Mail, Outlook, several Android apps) switch to these colours when the
+   reader's phone or computer is in dark mode. Elements get their dark-mode class automatically from
+   their light-mode inline colour (see withDarkClasses), so templates only use the light palette. */
+const DARK_RULES = [
+  // [match in the inline style, class]
+  [/(?:^|;)\s*color:#0e1726/i, 'dm-ink'],
+  [/(?:^|;)\s*color:#3f4c60/i, 'dm-text'],
+  [/(?:^|;)\s*color:#5a687e/i, 'dm-muted'],
+  [/(?:^|;)\s*color:#7c8aa0/i, 'dm-subtle'],
+  [/(?:^|;)\s*color:#1675a9/i, 'dm-link'],
+  [/(?:^|;)\s*color:#0b7f72/i, 'dm-teal'],
+  [/(?:^|;)\s*color:#6d4aff/i, 'dm-violet'],
+  [/(?:^|;)\s*color:#d4521f/i, 'dm-coral'],
+  [/(?:^|;)\s*background:#f1f4f9/i, 'dm-page'],
+  [/(?:^|;)\s*background:#ffffff/i, 'dm-card'],
+  [/(?:^|;)\s*background:#f7f9fc/i, 'dm-foot'],
+  [/(?:^|;)\s*background:#eaf5fb/i, 'dm-box-blue'],
+  [/(?:^|;)\s*background:#e6f7f5/i, 'dm-box-teal'],
+  [/(?:^|;)\s*background:#f1edff/i, 'dm-box-violet'],
+  [/(?:^|;)\s*background:#fff0e9/i, 'dm-box-coral'],
+  [/border(?:-top)?:1px solid #e4e9f1/i, 'dm-line'],
+];
+const DARK_COLOURS = {
+  'dm-ink': 'color:#f1f5fb', 'dm-text': 'color:#c3cede', 'dm-muted': 'color:#a3b1c6', 'dm-subtle': 'color:#8592a8',
+  'dm-link': 'color:#4fb3e8', 'dm-teal': 'color:#2dd4bf', 'dm-violet': 'color:#b3a2ff', 'dm-coral': 'color:#ff8a5c',
+};
+const DARK_BACKGROUNDS = {
+  'dm-page': 'background:#0b1220', 'dm-card': 'background:#131c2f', 'dm-foot': 'background:#0f1729',
+  'dm-box-blue': 'background:#122a40;border-color:#1d4466', 'dm-box-teal': 'background:#0e2f2c;border-color:#165048',
+  'dm-box-violet': 'background:#241d4d', 'dm-box-coral': 'background:#3a1d12;border-color:#6b3420',
+  'dm-line': 'border-color:#24304a',
+};
+const important = (decls) => decls.split(';').map((d) => `${d} !important`).join(';');
+const DARK_CSS = [
+  ':root{color-scheme:light dark;supported-color-schemes:light dark;}',
+  '@media (prefers-color-scheme: dark){',
+  ...Object.entries({ ...DARK_BACKGROUNDS, ...DARK_COLOURS }).map(([cls, decls]) => `.${cls}{${important(decls)}}`),
+  '}',
+  // Outlook (web and apps) marks its dark mode with these attributes instead of the media query.
+  ...Object.entries(DARK_COLOURS).map(([cls, decls]) => `[data-ogsc] .${cls}{${important(decls)}}`),
+  ...Object.entries(DARK_BACKGROUNDS).map(([cls, decls]) => `[data-ogsb] .${cls}{${important(decls)}}`),
+].join('');
+
+function withDarkClasses(html) {
+  return html.replace(/<([a-z][a-z0-9]*)(\s[^>]*?)?\sstyle="([^"]*)"/gi, (match, tag, attrs = '', style) => {
+    const classes = DARK_RULES.filter(([re]) => re.test(style)).map(([, cls]) => cls);
+    if (!classes.length || /\sclass="/i.test(attrs)) return match;
+    return `<${tag}${attrs} class="${classes.join(' ')}" style="${style}"`;
+  });
+}
+
 function layout({ preheader, eyebrow, title, intro, body, ctaLabel, ctaUrl, note, reason, openPixelUrl, assetOrigin }) {
   const origin = assetOrigin || SITE_ORIGIN;
   return `<!doctype html>
@@ -103,7 +155,9 @@ function layout({ preheader, eyebrow, title, intro, body, ctaLabel, ctaUrl, note
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <meta name="color-scheme" content="light only" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="supported-color-schemes" content="light dark" />
+  <style>${DARK_CSS}</style>
   <title>${escapeHtml(title.replace(/<[^>]+>/g, ''))}</title>
   <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet" />
 </head>
@@ -435,7 +489,7 @@ function renderEmail(key, options = {}) {
   return {
     key: template.key,
     subject: fillSubject(options.subject, template, r),
-    html: template.html(ctx),
+    html: withDarkClasses(template.html(ctx)),
     text: template.text(ctx),
     destinationUrl: makeLinker(template, { trackingId: options.trackingId })(template.primaryPath, template.primaryParams || {}),
   };
