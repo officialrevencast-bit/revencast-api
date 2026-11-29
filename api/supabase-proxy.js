@@ -2028,6 +2028,75 @@ async function handler(req, res) {
         return res.status(200).json({ errors });
       }
 
+      // ---- AI agent quote requests (table: agent_requests, see sql/agent_requests.sql) ----
+      if (action === 'admin_list_agent_requests') {
+        const q = String(req.body?.query || '').trim().toLowerCase();
+        const statusFilter = String(req.body?.status || '').trim().toLowerCase();
+        const limitRaw = Number(req.body?.limit ?? 50);
+        const offsetRaw = Number(req.body?.offset ?? 0);
+        const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.floor(limitRaw))) : 50;
+        const offset = Number.isFinite(offsetRaw) ? Math.max(0, Math.floor(offsetRaw)) : 0;
+
+        const all = await fetchSupabaseRows(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, 'agent_requests', {
+          select: 'id,full_name,email,company,website,phone,industry,agents,tools_used,needs,timeline,budget_range,source_agent,page_url,status,internal_notes,created_at,updated_at',
+          order: 'created_at.desc',
+          limit: '5000'
+        });
+        const counts = all.reduce((acc, item) => {
+          const key = String(item?.status || 'new');
+          acc[key] = (acc[key] || 0) + 1;
+          return acc;
+        }, {});
+        const rows = all.filter((item) => {
+          if (statusFilter && String(item?.status || '').toLowerCase() !== statusFilter) return false;
+          if (!q) return true;
+          return [item?.full_name, item?.email, item?.company, item?.industry, item?.needs, item?.tools_used, ...(Array.isArray(item?.agents) ? item.agents : [])]
+            .some((value) => String(value || '').toLowerCase().includes(q));
+        });
+        const paged = rows.slice(offset, offset + limit);
+        return res.status(200).json({ requests: paged, total: rows.length, all_total: all.length, counts, limit, offset });
+      }
+
+      if (action === 'admin_update_agent_request') {
+        const id = String(req.body?.id || '').trim();
+        if (!id) return res.status(400).json({ error: 'id is required' });
+        const allowed = ['new', 'contacted', 'call_booked', 'quoted', 'won', 'lost', 'archived'];
+        const patch = { updated_at: new Date().toISOString() };
+        if (req.body?.status !== undefined) {
+          const status = String(req.body.status || '').trim();
+          if (!allowed.includes(status)) return res.status(400).json({ error: `status must be one of: ${allowed.join(', ')}` });
+          patch.status = status;
+        }
+        if (req.body?.internal_notes !== undefined) {
+          patch.internal_notes = String(req.body.internal_notes || '').slice(0, 5000) || null;
+        }
+        const resp = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/agent_requests?id=eq.${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { ...supabaseHeaders(SUPABASE_SERVICE_ROLE_KEY, 'return=representation') },
+          body: JSON.stringify(patch)
+        });
+        const payload = await parseJsonSafe(resp);
+        if (!resp.ok) return res.status(500).json({ error: payload?.message || payload?.error || 'Failed to update agent request' });
+        return res.status(200).json({ ok: true, request: Array.isArray(payload) ? payload[0] : payload });
+      }
+
+      // ---- Contact message status (new / replied / archived) ----
+      if (action === 'admin_update_contact_status') {
+        const id = String(req.body?.id || '').trim();
+        const status = String(req.body?.status || '').trim();
+        const allowed = ['new', 'replied', 'archived'];
+        if (!id) return res.status(400).json({ error: 'id is required' });
+        if (!allowed.includes(status)) return res.status(400).json({ error: `status must be one of: ${allowed.join(', ')}` });
+        const resp = await fetch(`${SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/contact_submissions?id=eq.${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { ...supabaseHeaders(SUPABASE_SERVICE_ROLE_KEY, 'return=representation') },
+          body: JSON.stringify({ status })
+        });
+        const payload = await parseJsonSafe(resp);
+        if (!resp.ok) return res.status(500).json({ error: payload?.message || payload?.error || 'Failed to update contact status' });
+        return res.status(200).json({ ok: true, submission: Array.isArray(payload) ? payload[0] : payload });
+      }
+
       if (action === 'admin_resolve_error') {
         const source = String(req.body?.source || '').trim();
         const id = String(req.body?.id || '').trim();
