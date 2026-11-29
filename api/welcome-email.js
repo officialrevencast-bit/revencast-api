@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { renderEmail, listTemplates, parseTemplateKey } = require('./_email-templates.js');
 
 function getEnv(name) {
   return String(process.env[name] || '').trim();
@@ -52,26 +53,21 @@ function buildTrackingId() {
   return `${Date.now()}-${crypto.randomBytes(12).toString('hex')}`;
 }
 
-function buildTrackedUrls(req, trackingId, templateKey = 'saved_preview') {
+// Click and open tracking run through this API; link destinations always point at the website
+// (templates build them on www.revencast.com, not on this API's host).
+function buildTracking(req, trackingId) {
   const origin = getOrigin(req).replace(/\/+$/, '');
-  const isOnboardingCredits = parseReEngageTemplateKey(templateKey) === 'onboarding_credits';
-  const destination = new URL(isOnboardingCredits ? '/simulation' : '/pricing', origin);
-  if (!isOnboardingCredits) destination.searchParams.set('return_context', 'simulation_resume');
-  destination.searchParams.set('utm_source', 'email');
-  destination.searchParams.set('utm_medium', 'reengagement');
-  destination.searchParams.set('utm_campaign', isOnboardingCredits ? 'onboarding_simulations_reminder' : 'preview_upgrade');
-  destination.searchParams.set('email_tracking_id', trackingId);
-
-  const click = new URL('/api/welcome-email', origin);
-  click.searchParams.set('e', 'click');
-  click.searchParams.set('t', trackingId);
-  click.searchParams.set('u', destination.toString());
-
+  const wrap = (destination) => {
+    const click = new URL('/api/welcome-email', origin);
+    click.searchParams.set('e', 'click');
+    click.searchParams.set('t', trackingId);
+    click.searchParams.set('u', destination);
+    return click.toString();
+  };
   const open = new URL('/api/welcome-email', origin);
   open.searchParams.set('e', 'open');
   open.searchParams.set('t', trackingId);
-
-  return { clickUrl: click.toString(), openPixelUrl: open.toString(), destinationUrl: destination.toString() };
+  return { wrap, openPixelUrl: open.toString() };
 }
 
 async function insertTrackingSend(row) {
@@ -260,240 +256,6 @@ function buildWelcomeEmailHtml({ name, email }) {
   `;
 }
 
-function parseReEngageTemplateKey(value) {
-  const key = String(value || '').trim().toLowerCase();
-  if (key === 'full_report') return 'full_report';
-  if (key === 'onboarding_credits') return 'onboarding_credits';
-  return 'saved_preview';
-}
-
-function buildOnboardingCreditsReEngageEmailHtml({ name, email, creditsRemaining, customBody, ctaUrl, openPixelUrl }) {
-  const firstName = escapeHtml(getFirstName(name, email));
-  const credits = Math.max(1, Math.min(2, Number(creditsRemaining) || 2));
-  const bodyContent = String(customBody || '').trim();
-  const defaultBody = bodyContent || `
-    <p style="margin:0 0 18px;color:#d0d0d0;font-size:15px;line-height:1.75;">You have <strong style="color:#5ed3f3;">${credits} free Revencast simulation${credits === 1 ? '' : 's'}</strong> waiting in your account. ${credits === 1 ? 'Use it' : 'Use them'} to pressure-test the ideas worth pursuing before you commit more time, budget, or momentum.</p>
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 20px;border:1px solid rgba(94,211,243,.28);border-radius:14px;background:rgba(94,211,243,.08);">
-      <tr><td style="padding:20px;text-align:center;"><div style="color:#5ed3f3;font-size:30px;line-height:1;font-weight:900;">${credits}</div><div style="margin-top:6px;color:#ffffff;font-size:15px;font-weight:800;">free idea validation${credits === 1 ? '' : 's'}</div><div style="margin-top:6px;color:#b8c0c9;font-size:13px;line-height:1.55;">Market signals, competitor context, pricing guidance, and practical next steps.</div></td></tr>
-    </table>
-    <p style="margin:0;color:#d0d0d0;font-size:15px;line-height:1.75;">A strong idea deserves evidence, not guesswork. Start with the one decision you want to make with more confidence today.</p>
-  `;
-  return `
-    <div style="margin:0;padding:0;background:#0f1215;color:#f0f0f0;font-family:'Segoe UI',Arial,sans-serif;">
-      <div style="display:none;max-height:0;overflow:hidden;opacity:0;">Your free Revencast simulations are ready when your next idea is.</div>
-      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#0f1215;padding:34px 16px;"><tr><td align="center">
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px;background:#1a1e24;border:1px solid rgba(94,211,243,.24);border-radius:20px;overflow:hidden;box-shadow:0 18px 46px rgba(0,0,0,.40);">
-          <tr><td style="height:4px;background:linear-gradient(90deg,#5ed3f3,#1675a9,#5ed3f3);"></td></tr>
-          <tr><td style="padding:34px 36px 28px;background:linear-gradient(135deg,rgba(94,211,243,.18),rgba(22,117,169,.08));border-bottom:1px solid rgba(255,255,255,.06);">
-            <img src="https://www.revencast.com/logo/rbg.png" alt="Revencast" style="height:50px;width:auto;border:0;display:block;" />
-            <h1 style="margin:20px 0 0;font-size:27px;line-height:1.3;color:#ffffff;font-weight:800;">${firstName}, your free simulations are ready</h1>
-            <p style="margin:10px 0 0;color:#b8c0c9;font-size:15px;line-height:1.65;">Turn your next idea into a better-informed decision.</p>
-          </td></tr>
-          <tr><td style="padding:30px 36px 10px;">${defaultBody}
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:24px;"><tr><td align="center"><a href="${escapeHtml(ctaUrl || 'https://www.revencast.com/simulation')}" style="display:inline-block;padding:16px 28px;border-radius:12px;background:linear-gradient(135deg,#5ed3f3,#1675a9);color:#0f1215;text-decoration:none;font-weight:900;font-size:15px;">Start my free simulation${credits === 1 ? '' : 's'}</a></td></tr></table>
-            <p style="margin:16px 0 0;color:#7f8b99;font-size:13px;line-height:1.5;text-align:center;">No checkout required. Your available simulations are already in your account.</p>
-          </td></tr>
-          <tr><td style="padding:20px 36px;border-top:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.02);color:#7f8b99;font-size:12px;line-height:1.6;">Questions? <a href="mailto:support@revencast.com" style="color:#5ed3f3;text-decoration:none;">support@revencast.com</a>.</td></tr>
-        </table>${openPixelUrl ? `<img src="${escapeHtml(openPixelUrl)}" width="1" height="1" alt="" style="display:none;width:1px;height:1px;opacity:0;overflow:hidden;" />` : ''}
-      </td></tr></table>
-    </div>`;
-}
-
-function buildSavedPreviewReEngageEmailHtml({ name, email, ideaName, ideaDescription, targetCountry, customBody, ctaUrl, openPixelUrl }) {
-  const firstName = escapeHtml(getFirstName(name, email));
-  const idea = escapeHtml(String(ideaName || 'your idea').trim());
-  const description = escapeHtml(String(ideaDescription || '').trim());
-  const country = escapeHtml(String(targetCountry || '').trim());
-  const marketLine = country ? ` for ${country}` : '';
-  const bodyContent = String(customBody || '').trim();
-
-  const defaultBody = bodyContent || `
-    <p style="margin:0 0 16px;color:#d0d0d0;font-size:15px;line-height:1.75;">You started a Revencast preview for <strong style="color:#ffffff;">${idea}</strong>${marketLine}. The preview is still saved, so you can continue without entering the idea again.</p>
-    <p style="margin:0 0 20px;color:#d0d0d0;font-size:15px;line-height:1.75;">Continuing the simulation will use the same idea and market inputs you already provided. The next step adds deeper sections for competitors, financials, risks, and execution planning.</p>
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 20px;border:1px solid rgba(94,211,243,.16);border-radius:12px;background:rgba(255,255,255,.035);">
-      <tr>
-        <td style="padding:17px 18px;color:#d9dee4;font-size:14px;line-height:1.65;">
-          <strong style="display:block;margin:0 0 6px;color:#ffffff;font-size:15px;">Your saved preview</strong>
-          Idea: ${idea}<br />
-          ${country ? `Market: ${country}<br />` : ''}
-          ${description ? `Notes: ${description}<br />` : ''}
-          Status: ready to continue
-        </td>
-      </tr>
-    </table>
-    <p style="margin:0 0 16px;color:#d0d0d0;font-size:15px;line-height:1.75;">If you are still considering this idea, this is the quickest way to pick up where you left off.</p>
-  `;
-
-  return `
-    <div style="margin:0;padding:0;background:#0f1215;color:#f0f0f0;font-family:'Segoe UI',Arial,sans-serif;">
-      <div style="display:none;max-height:0;overflow:hidden;opacity:0;">Your saved Revencast preview for ${idea} is ready to continue.</div>
-      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#0f1215;padding:30px 16px;">
-        <tr>
-          <td align="center">
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:620px;background:#1a1e24;border:1px solid rgba(94,211,243,.18);border-radius:16px;overflow:hidden;box-shadow:0 14px 36px rgba(0,0,0,.32);">
-              <tr>
-                <td style="height:3px;background:#5ed3f3;"></td>
-              </tr>
-              <tr>
-                <td style="padding:30px 36px 26px;background:rgba(94,211,243,.07);border-bottom:1px solid rgba(255,255,255,.06);">
-                  <img src="https://www.revencast.com/logo/rbg.png" alt="Revencast" style="height:50px;width:auto;border:0;display:block;" />
-                  <h1 style="margin:20px 0 0;font-size:25px;line-height:1.32;color:#ffffff;font-weight:800;">${firstName}, your preview is still saved</h1>
-                  <p style="margin:10px 0 0;color:#b8c0c9;font-size:15px;line-height:1.65;">You can continue the simulation whenever you are ready.</p>
-                </td>
-              </tr>
-              <tr>
-                <td style="padding:28px 36px 8px;">
-                  ${defaultBody}
-                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:8px;">
-                    <tr>
-                      <td align="center">
-                        <a href="${escapeHtml(ctaUrl || 'https://www.revencast.com/pricing?return_context=simulation_resume&utm_source=email&utm_medium=reengagement&utm_campaign=preview_upgrade')}" style="display:inline-block;padding:14px 22px;border-radius:10px;background:#5ed3f3;color:#0f1215;text-decoration:none;font-weight:800;font-size:15px;">Continue saved preview</a>
-                      </td>
-                    </tr>
-                  </table>
-                  <p style="margin:16px 0 0;color:#7f8b99;font-size:13px;line-height:1.5;text-align:center;">This opens the saved preview flow using your existing inputs.</p>
-                </td>
-              </tr>
-              <tr>
-                <td style="padding:20px 36px;border-top:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.02);color:#7f8b99;font-size:12px;line-height:1.6;">
-                  Questions? <a href="mailto:support@revencast.com" style="color:#5ed3f3;text-decoration:none;">support@revencast.com</a><br />
-                  You are getting this because you ran a free preview for "${idea}".
-                </td>
-              </tr>
-            </table>
-            ${openPixelUrl ? `<img src="${escapeHtml(openPixelUrl)}" width="1" height="1" alt="" style="display:none;width:1px;height:1px;opacity:0;overflow:hidden;" />` : ''}
-          </td>
-        </tr>
-      </table>
-    </div>
-  `;
-}
-
-function buildFullReportReEngageEmailHtml({ name, email, ideaName, ideaDescription, targetCountry, customBody, ctaUrl, openPixelUrl }) {
-  const firstName = escapeHtml(getFirstName(name, email));
-  const idea = escapeHtml(String(ideaName || 'your idea').trim());
-  const description = escapeHtml(String(ideaDescription || '').trim());
-  const country = escapeHtml(String(targetCountry || '').trim());
-  const bodyContent = String(customBody || '').trim();
-
-  const defaultBody = bodyContent || `
-    <p style="margin:0 0 16px;color:#d0d0d0;font-size:15px;line-height:1.75;">You already ran a preview for <strong style="color:#5ed3f3;">${idea}</strong>${country ? ` in ${country}` : ''}. The saved preview gave you the first signals; the complete simulation adds the deeper business view.</p>
-    <p style="margin:0 0 22px;color:#d0d0d0;font-size:15px;line-height:1.75;">If you are still deciding whether this idea is worth pursuing, the next step gives you the sections that are most useful for comparison, planning, and execution.</p>
-    <div style="margin:0 0 22px;padding:2px;border-radius:16px;background:linear-gradient(135deg,rgba(94,211,243,.35),rgba(22,117,169,.15));">
-      <div style="padding:20px;border-radius:14px;background:#171b20;">
-        <div style="margin:0 0 14px;color:#8fe3fb;font-size:12px;letter-spacing:.12em;text-transform:uppercase;font-weight:800;">Complete simulation includes</div>
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:separate;border-spacing:0 10px;">
-          <tr><td width="28" valign="top" style="color:#5ed3f3;font-weight:900;">1.</td><td style="color:#e6e9ec;font-size:14px;line-height:1.6;"><strong style="color:#ffffff;">Competitor context</strong> with positioning and pricing comparison</td></tr>
-          <tr><td width="28" valign="top" style="color:#5ed3f3;font-weight:900;">2.</td><td style="color:#e6e9ec;font-size:14px;line-height:1.6;"><strong style="color:#ffffff;">Financial estimates</strong> including revenue, costs, and breakeven signals</td></tr>
-          <tr><td width="28" valign="top" style="color:#5ed3f3;font-weight:900;">3.</td><td style="color:#e6e9ec;font-size:14px;line-height:1.6;"><strong style="color:#ffffff;">Execution roadmap</strong> with milestones, KPIs, and risk notes</td></tr>
-          <tr><td width="28" valign="top" style="color:#5ed3f3;font-weight:900;">4.</td><td style="color:#e6e9ec;font-size:14px;line-height:1.6;"><strong style="color:#ffffff;">Public sentiment</strong> pulled from forums, and social discussion</td></tr>
-        </table>
-      </div>
-    </div>
-    <p style="margin:0 0 18px;color:#d0d0d0;font-size:15px;line-height:1.75;">Building more than one idea? Get <strong style="color:#5ed3f3;">5 simulations for $9.95</strong> and keep validating without starting from scratch.</p>
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 4px;"><tr><td align="center" style="padding:10px 14px;border-radius:10px;background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.3);text-align:center;"><span style="color:#fbbf24;font-size:13px;line-height:1.5;font-weight:700;">Early access pricing will not last - lock in your rate now.</span></td></tr></table>
-  `;
-
-  return `
-    <div style="margin:0;padding:0;background:#0f1215;color:#f0f0f0;font-family:'Segoe UI',Arial,sans-serif;">
-      <div style="display:none;max-height:0;overflow:hidden;opacity:0;">Your Revencast preview for ${idea} can be completed from the saved simulation.</div>
-      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#0f1215;padding:34px 16px;">
-        <tr>
-          <td align="center">
-            <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px;background:#1a1e24;border:1px solid rgba(94,211,243,.24);border-radius:20px;overflow:hidden;box-shadow:0 18px 46px rgba(0,0,0,.40);">
-              <tr><td style="height:4px;background:linear-gradient(90deg,#5ed3f3,#1675a9,#5ed3f3);"></td></tr>
-              <tr>
-                <td style="padding:34px 36px 28px;background:linear-gradient(135deg,rgba(94,211,243,.14),rgba(22,117,169,.08));text-align:center;border-bottom:1px solid rgba(255,255,255,.06);">
-                  <img src="https://www.revencast.com/logo/rbg.png" alt="Revencast" style="height:50px;width:auto;border:0;" />
-                  <h1 style="margin:18px 0 0;font-size:27px;line-height:1.3;color:#ffffff;font-weight:800;">${firstName}, continue the simulation for ${idea}</h1>
-                  <p style="margin:10px auto 0;color:#b8c0c9;font-size:15px;line-height:1.65;max-width:480px;">Your preview is saved. Complete it when you are ready to review the deeper analysis.</p>
-                </td>
-              </tr>
-              <tr>
-                <td style="padding:30px 36px 8px;">
-                  ${defaultBody}
-                  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:8px;">
-                    <tr>
-                      <td align="center">
-                        <a href="${escapeHtml(ctaUrl || 'https://www.revencast.com/pricing?return_context=simulation_resume&utm_source=email&utm_medium=reengagement&utm_campaign=preview_upgrade')}" style="display:inline-block;padding:16px 28px;border-radius:12px;background:linear-gradient(135deg,#5ed3f3,#1675a9);color:#0f1215;text-decoration:none;font-weight:900;font-size:15px;">Unlock Full Report - $1.99</a>
-                      </td>
-                    </tr>
-                  </table>
-                  <p style="margin:16px 0 0;color:#7f8b99;font-size:13px;line-height:1.5;text-align:center;">This opens the saved preview flow using your existing inputs.</p>
-                </td>
-              </tr>
-              <tr>
-                <td style="padding:20px 36px;border-top:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.02);color:#7f8b99;font-size:12px;line-height:1.6;">
-                  Questions? <a href="mailto:support@revencast.com" style="color:#5ed3f3;text-decoration:none;">support@revencast.com</a><br />
-                  You are getting this because you ran a free preview for "${idea}".
-                </td>
-              </tr>
-            </table>
-            ${openPixelUrl ? `<img src="${escapeHtml(openPixelUrl)}" width="1" height="1" alt="" style="display:none;width:1px;height:1px;opacity:0;overflow:hidden;" />` : ''}
-          </td>
-        </tr>
-      </table>
-    </div>
-  `;
-}
-
-function buildReEngageEmailHtml(options) {
-  const templateKey = parseReEngageTemplateKey(options?.templateKey);
-  if (templateKey === 'onboarding_credits') return buildOnboardingCreditsReEngageEmailHtml(options);
-  return templateKey === 'full_report' ? buildFullReportReEngageEmailHtml(options) : buildSavedPreviewReEngageEmailHtml(options);
-}
-
-function buildReEngageEmailText({ name, email, ideaName, targetCountry, destinationUrl, templateKey, creditsRemaining }) {
-  const greeting = `${name ? getFirstName(name, email) : 'Hi'},`;
-  const idea = ideaName || 'your idea';
-  if (parseReEngageTemplateKey(templateKey) === 'onboarding_credits') {
-    const credits = Math.max(1, Math.min(2, Number(creditsRemaining) || 2));
-    return [
-      greeting, '', `You have ${credits} free Revencast simulation${credits === 1 ? '' : 's'} waiting in your account.`, '',
-      'Use them to validate the ideas worth pursuing with market signals, competitor context, pricing guidance, and practical next steps.', '',
-      `Start your free simulation${credits === 1 ? '' : 's'}: ${destinationUrl}`, '', 'No checkout required.', '', 'Revencast Team'
-    ].join('\n');
-  }
-  if (parseReEngageTemplateKey(templateKey) === 'full_report') {
-    return [
-      greeting,
-      '',
-      `You recently ran a free preview simulation for "${idea}"${targetCountry ? ` targeting the ${targetCountry} market.` : '.'}`,
-      '',
-      'Your preview is saved, so you can continue from the same idea and market inputs.',
-      '',
-      'Unlock your complete market validation report starting at $1.99 for a single simulation.',
-      '',
-      'The complete simulation adds competitor context, financial estimates, risk notes, and execution planning.',
-      '',
-      `Unlock full report: ${destinationUrl}`,
-      '',
-      'Revencast Team'
-    ].join('\n');
-  }
-  return [
-    greeting,
-    '',
-    `You recently ran a free preview simulation for "${idea}"${targetCountry ? ` targeting the ${targetCountry} market.` : '.'}`,
-    '',
-    'Your preview is still saved, so you can continue without entering the idea again.',
-    '',
-    'Continuing the simulation will use the same idea and market inputs you already provided.',
-    '',
-    'The next step adds:',
-    '- competitor context',
-    '- financial estimates',
-    '- risk notes',
-    '- execution planning',
-    '',
-    `Continue here: ${destinationUrl}`,
-    '',
-    'Your preview data is safely saved.',
-    '',
-    'Revencast Team'
-  ].join('\n');
-}
-
 async function handler(req, res) {
   const { authorizeRequest, setCors } = await import('./_auth-utils.js');
   setCors(res, 'GET, POST, OPTIONS');
@@ -525,138 +287,128 @@ async function handler(req, res) {
       return res.status(200).json({ ok: true, skipped: true, reason: 'Welcome email sending disabled on this endpoint' });
     }
 
-    // ─── Re-engagement Email Flow ───
-    if (action === 'reengage') {
+    // ─── Admin email templates (admin console "Templates" tab) ───
+    if (action === 'list_templates' || action === 'preview_template' || action === 'reengage') {
       const adminEmails = new Set([
         'nomanromane@gmail.com',
         'armaan2004ahmed@gmail.com',
       ]);
       const adminEmail = String(auth.email || '').trim().toLowerCase();
       if (!adminEmails.has(adminEmail)) {
-        return res.status(403).json({ error: 'Only admins can send re-engagement emails' });
+        return res.status(403).json({ error: 'Only admins can use email templates' });
+      }
+
+      if (action === 'list_templates') {
+        return res.status(200).json({ templates: listTemplates() });
+      }
+
+      // Renders the real email for the admin preview (nothing is sent or stored).
+      if (action === 'preview_template') {
+        const rendered = renderEmail(req.body?.template_key, {
+          recipient: req.body?.recipient || {},
+          subject: req.body?.subject_line,
+          customBody: req.body?.custom_body
+        });
+        return res.status(200).json({ template_key: rendered.key, subject: rendered.subject, html: rendered.html, text: rendered.text });
       }
 
       const { recipients, custom_body, subject_line } = req.body || {};
-      const templateKey = parseReEngageTemplateKey(req.body?.template_key);
+      const templateKey = parseTemplateKey(req.body?.template_key);
 
       if (!Array.isArray(recipients) || recipients.length === 0) {
         return res.status(400).json({ error: 'recipients array is required with at least one recipient' });
       }
-
       if (recipients.length > 50) {
         return res.status(400).json({ error: 'Cannot send to more than 50 recipients at once' });
       }
 
-      const results = [];
       const errors = [];
-
+      const seen = new Set();
+      const jobs = [];
       for (const recipient of recipients) {
-        const email = String(recipient.email || '').trim().toLowerCase();
-        const name = String(recipient.name || '').trim();
-        const ideaName = String(recipient.idea_name || '').trim();
-        const ideaDescription = String(recipient.product_idea || '').trim();
-        const targetCountry = String(recipient.target_country || '').trim();
-        const creditsRemaining = Number(recipient.onboarding_credits_remaining || 0);
-        const trackingId = buildTrackingId();
-        const { clickUrl, openPixelUrl, destinationUrl } = buildTrackedUrls(req, trackingId, templateKey);
-        const subject = String(subject_line || '').trim()
-          .replace(/\{idea\}/g, ideaName || 'your idea')
-          .replace(/\{name\}/g, name || getFirstName(name, email))
-          .replace(/\{country\}/g, targetCountry || 'your market')
-          .replace(/\{credits\}/g, String(Math.max(1, Math.min(2, creditsRemaining || 2))))
-          .replace(/\{simulation_label\}/g, Number(creditsRemaining || 2) === 1 ? 'simulation' : 'simulations')
-          .replace(/\{simulation_verb\}/g, Number(creditsRemaining || 2) === 1 ? 'is' : 'are')
-          || `What people really think about "${ideaName || 'your idea'}"`;
-
-        if (!email) {
-          errors.push({ email, error: 'Missing email address' });
+        const email = String(recipient?.email || '').trim().toLowerCase();
+        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          errors.push({ email, error: 'Missing or invalid email address' });
           continue;
         }
+        if (seen.has(email)) continue;
+        seen.add(email);
+        const trackingId = buildTrackingId();
+        const { wrap, openPixelUrl } = buildTracking(req, trackingId);
+        const rendered = renderEmail(templateKey, {
+          recipient: { ...recipient, email },
+          subject: subject_line,
+          customBody: custom_body,
+          trackingId,
+          wrap,
+          openPixelUrl
+        });
+        jobs.push({ recipient, email, trackingId, rendered });
+      }
 
+      await Promise.all(jobs.map((job) => insertTrackingSend({
+        tracking_id: job.trackingId,
+        firebase_uid: String(job.recipient.firebase_uid || '').trim() || null,
+        email: job.email,
+        display_name: String(job.recipient.name || '').trim() || null,
+        idea_name: String(job.recipient.idea_name || '').trim() || null,
+        target_country: String(job.recipient.target_country || '').trim() || null,
+        preview_report_id: String(job.recipient.preview_report_id || '').trim() || null,
+        subject: job.rendered.subject,
+        status: 'pending'
+      })));
+
+      // One Resend batch call per request (up to 100 emails) stays inside Resend's per-second rate limit.
+      const results = [];
+      if (jobs.length) {
+        let ids = [];
+        let batchError = '';
         try {
-          await insertTrackingSend({
-            tracking_id: trackingId,
-            firebase_uid: String(recipient.firebase_uid || '').trim() || null,
-            email,
-            display_name: name || null,
-            idea_name: ideaName || null,
-            target_country: targetCountry || null,
-            preview_report_id: String(recipient.preview_report_id || recipient.latest_preview_id || '').trim() || null,
-            subject,
-            status: 'pending'
-          });
-
-          const response = await fetch('https://api.resend.com/emails', {
+          const response = await fetch('https://api.resend.com/emails/batch', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${RESEND_API_KEY}`,
               'User-Agent': 'Revencast/1.0'
             },
-            body: JSON.stringify({
+            body: JSON.stringify(jobs.map((job) => ({
               from: 'Revencast Team <hello@revencast.com>',
-              to: email,
-              subject: subject,
-              html: buildReEngageEmailHtml({
-                name,
-                email,
-                ideaName,
-                ideaDescription,
-                targetCountry,
-                customBody: custom_body || '',
-                ctaUrl: clickUrl,
-                openPixelUrl,
-                templateKey,
-                creditsRemaining
-              }),
-              text: buildReEngageEmailText({
-                name,
-                email,
-                ideaName,
-                targetCountry,
-                destinationUrl,
-                templateKey,
-                creditsRemaining
-              })
-            })
+              to: job.email,
+              reply_to: 'support@revencast.com',
+              subject: job.rendered.subject,
+              html: job.rendered.html,
+              text: job.rendered.text
+            })))
           });
-
           const payload = await parseJsonSafe(response);
-          if (response.ok) {
-            const sentAt = new Date().toISOString();
-            await updateTrackingSend(trackingId, {
-              status: 'sent',
-              provider_email_id: payload?.id || null,
-              sent_at: sentAt
-            });
-            await insertTrackingEvent({
-              tracking_id: trackingId,
-              event_type: 'sent',
-              firebase_uid: String(recipient.firebase_uid || '').trim() || null,
-              email
-            });
-            results.push({ email, status: 'sent', email_id: payload?.id || '', tracking_id: trackingId });
-          } else {
-            await updateTrackingSend(trackingId, {
-              status: 'failed',
-              error: payload?.message || payload?.error || `resend_${response.status}`
-            });
-            errors.push({
-              email,
-              error: payload?.message || payload?.error || `resend_${response.status}`
-            });
-          }
+          if (response.ok) ids = Array.isArray(payload?.data) ? payload.data : [];
+          else batchError = payload?.message || payload?.error || `resend_${response.status}`;
         } catch (err) {
-          await updateTrackingSend(trackingId, {
-            status: 'failed',
-            error: err?.message || 'Network error'
-          });
-          errors.push({ email, error: err?.message || 'Network error' });
+          batchError = err?.message || 'Network error';
         }
+
+        const sentAt = new Date().toISOString();
+        await Promise.all(jobs.map(async (job, index) => {
+          if (batchError) {
+            await updateTrackingSend(job.trackingId, { status: 'failed', error: batchError });
+            errors.push({ email: job.email, error: batchError });
+            return;
+          }
+          const providerId = ids[index]?.id || null;
+          await updateTrackingSend(job.trackingId, { status: 'sent', provider_email_id: providerId, sent_at: sentAt });
+          await insertTrackingEvent({
+            tracking_id: job.trackingId,
+            event_type: 'sent',
+            firebase_uid: String(job.recipient.firebase_uid || '').trim() || null,
+            email: job.email
+          });
+          results.push({ email: job.email, status: 'sent', email_id: providerId || '', tracking_id: job.trackingId });
+        }));
       }
 
       return res.status(200).json({
         ok: true,
+        template_key: templateKey,
         sent_count: results.length,
         error_count: errors.length,
         results,
