@@ -11,7 +11,8 @@
 // data (`context`), then old chat turns, then the tail of the chat's report context.
 // If it still does not fit, the request is refused instead of billed at the higher rate.
 //
-// Rollback: set AI_PROVIDER=openai on the server to go back to OpenAI without a code change.
+// Provider: Claude when ANTHROPIC_API_KEY is set, otherwise OpenAI. Rollback: set
+// AI_PROVIDER=openai on the server to go back to OpenAI without a code change.
 
 import Anthropic from '@anthropic-ai/sdk';
 import { jsonrepair } from 'jsonrepair';
@@ -94,7 +95,11 @@ export default async function handler(req, res) {
   if (!auth || !auth.ok) return;
 
   const body = req.body || {};
-  const provider = String(process.env.AI_PROVIDER || 'anthropic').trim().toLowerCase();
+  // Claude when its key is set; OpenAI until then (or when AI_PROVIDER=openai), so a
+  // deploy before the key is added keeps working.
+  const provider = String(
+    process.env.AI_PROVIDER || (process.env.ANTHROPIC_API_KEY ? 'anthropic' : 'openai')
+  ).trim().toLowerCase();
 
   try {
     if (provider === 'openai') {
