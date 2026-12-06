@@ -14,6 +14,7 @@
 // Rollback: set AI_PROVIDER=openai on the server to go back to OpenAI without a code change.
 
 import Anthropic from '@anthropic-ai/sdk';
+import { jsonrepair } from 'jsonrepair';
 import { authorizeRequest, setCors } from './_auth-utils.js';
 
 const DEBUG_LOGS = String(process.env.APP_DEBUG_LOGS || '').toLowerCase() === 'true' || process.env.APP_DEBUG_LOGS === '1';
@@ -217,8 +218,42 @@ async function handleAnthropic(body, res) {
     ...buildPrompt(parts)
   };
 
+  // Structured output: when the page sends the shape it expects, Claude is held to it,
+  // so the reply is always valid JSON with exactly those keys.
+  const jsonSchema = task.json ? templateToJsonSchema(body.schema_template) : null;
+  if (jsonSchema) {
+    params.output_config = { ...params.output_config, format: { type: 'json_schema', schema: jsonSchema } };
+  }
+
   // Streaming avoids request timeouts on long outputs; finalMessage() gives the whole reply.
-  const message = await client.messages.stream(params).finalMessage();
+  let structured = !!jsonSchema;
+  const run = async () => {
+    try {
+      return await client.messages.stream(params).finalMessage();
+    } catch (err) {
+      if (!(structured && err instanceof Anthropic.BadRequestError)) throw err;
+      // A schema the API cannot compile: run without it rather than fail the report.
+      console.error('Structured output rejected, retrying without it:', err.message);
+      structured = false;
+      const { format, ...outputConfig } = params.output_config;
+      params.output_config = outputConfig;
+      return client.messages.stream(params).finalMessage();
+    }
+  };
+
+  let message = await run();
+  // JSON tasks: the page needs parseable JSON. Clean or repair the reply here, and ask
+  // once more if it cannot be repaired.
+  let jsonFix = null;
+  if (task.json && message.stop_reason !== 'refusal') {
+    jsonFix = ensureValidJson(messageText(message));
+    if (!jsonFix.ok) {
+      console.error('Reply was not valid JSON and could not be repaired; asking again.');
+      message = await run();
+      jsonFix = ensureValidJson(messageText(message));
+      jsonFix.retried = true;
+    }
+  }
 
   const usage = message.usage || {};
   // One line per call in the server logs, to see real token use and cost per task.
@@ -233,15 +268,57 @@ async function handleAnthropic(body, res) {
     output_tokens: usage.output_tokens ?? null,
     counted_input_tokens: fit.inputTokens,
     trimmed: fit.trimmed,
+    structured,
+    json_fix: jsonFix ? (jsonFix.ok ? jsonFix.how : 'failed') : null,
+    json_retried: !!jsonFix?.retried,
     stop_reason: message.stop_reason
   }));
 
-  const shaped = toClientShape(message, { trimmed: fit.trimmed, task: taskName });
+  const shaped = toClientShape(message, {
+    trimmed: fit.trimmed,
+    task: taskName,
+    text: jsonFix?.ok ? jsonFix.text : undefined
+  });
 
   if (message.stop_reason === 'refusal' && isResponsesApi) {
     return res.status(422).json({ error: 'ai_refused', details: shaped.choices[0].message.refusal });
   }
   return res.status(200).json(shaped);
+}
+
+// Turns the page's example object (e.g. { name: '', score: null, items: [{ title: '' }] })
+// into a JSON schema for structured output. Strings stay strings, numbers and nulls
+// become numbers, arrays take the shape of their first item, and every key is required.
+// Larger report schemas exceed the API's grammar size limit ("compiled grammar is too
+// large"), so only small ones (like the trends shape) use structured output. Everything
+// else is checked and repaired by ensureValidJson() below.
+const MAX_TEMPLATE_CHARS = 600;
+
+function templateToJsonSchema(template) {
+  if (!template || typeof template !== 'object' || Array.isArray(template)) return null;
+  try {
+    if (JSON.stringify(template).length > MAX_TEMPLATE_CHARS) return null;
+  } catch {
+    return null;
+  }
+  return schemaFor(template, 0);
+}
+
+function schemaFor(value, depth) {
+  if (depth > 10) return { type: 'string' };
+  if (Array.isArray(value)) {
+    const sample = value.find((v) => v !== undefined && v !== null && v !== '') ?? value[0];
+    return { type: 'array', items: value.length ? schemaFor(sample, depth + 1) : { type: 'string' } };
+  }
+  if (value === null || typeof value === 'number') return { type: 'number' };
+  if (typeof value === 'boolean') return { type: 'boolean' };
+  if (typeof value === 'object') {
+    const keys = Object.keys(value);
+    const properties = {};
+    for (const key of keys) properties[key] = schemaFor(value[key], depth + 1);
+    return { type: 'object', properties, required: keys, additionalProperties: false };
+  }
+  return { type: 'string' };
 }
 
 function buildPrompt(parts) {
@@ -342,13 +419,72 @@ async function fitToTokenBudget(client, model, parts) {
   );
 }
 
-// Returns Claude's answer in the response shapes the browser code already parses.
-function toClientShape(message, meta) {
-  const text = (message.content || [])
+function messageText(message) {
+  return (message.content || [])
     .filter((block) => block.type === 'text')
     .map((block) => block.text)
     .join('')
     .trim();
+}
+
+// Finds the JSON object in a reply: skips code fences or text around it and stops at
+// the brace that closes the first object (quotes and escapes are respected).
+function extractJsonObject(text) {
+  const start = text.indexOf('{');
+  if (start < 0) return '';
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return text.slice(start); // unclosed (for example cut off): let the repair step close it
+}
+
+// Returns { ok, text, how } where text is valid JSON when ok is true.
+function ensureValidJson(raw) {
+  const text = String(raw || '').trim();
+  const isObject = (s) => {
+    const v = JSON.parse(s);
+    return v && typeof v === 'object' && !Array.isArray(v);
+  };
+  try {
+    if (isObject(text)) return { ok: true, text, how: 'valid' };
+  } catch { /* try the next step */ }
+
+  const extracted = extractJsonObject(text);
+  if (extracted) {
+    try {
+      if (isObject(extracted)) return { ok: true, text: extracted, how: 'extracted' };
+    } catch { /* try the next step */ }
+  }
+
+  // Fixes stray quotes, missing commas, trailing commas, comments, unclosed brackets.
+  for (const candidate of [extracted, text]) {
+    if (!candidate) continue;
+    try {
+      const repaired = jsonrepair(candidate);
+      if (isObject(repaired)) return { ok: true, text: repaired, how: 'repaired' };
+    } catch { /* try the next candidate */ }
+  }
+  return { ok: false, text, how: 'failed' };
+}
+
+// Returns Claude's answer in the response shapes the browser code already parses.
+function toClientShape(message, meta) {
+  const text = meta.text ?? messageText(message);
   const stop = message.stop_reason;
   const refusal = stop === 'refusal'
     ? (message.stop_details?.explanation || 'The AI declined to answer this request.')
